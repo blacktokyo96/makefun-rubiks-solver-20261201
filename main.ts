@@ -803,6 +803,11 @@ function solveOptimal(cube, nodeBudget) {
     v.h1root = h1(v.axes[0].flip, v.axes[0].twist, v.axes[0].slice);
   }
   views.sort((a, b) => a.h1root - b.h1root);
+  // Lower bound on any solution's length: the max over the 6 views of the
+  // phase-1 pruning value at the root. A solution in any view has phase-1
+  // depth >= that view's h1root and total length >= its phase-1 depth, so
+  // the length is >= every view's h1root, hence >= their max.
+  const lb = views.reduce((m, v) => Math.max(m, v.h1root), 0);
 
   const path = new Int8Array(64);
   let best = null;
@@ -911,7 +916,7 @@ function solveOptimal(cube, nodeBudget) {
       if (stop) break;
     }
   }
-  return { moves: best, nodes: Math.min(spent, nodeBudget), proven: !stop };
+  return { moves: best, nodes: Math.min(spent, nodeBudget), proven: !stop, lb };
 }
 
 // ---------------------------------------------------------------- run
@@ -919,20 +924,19 @@ function solveOptimal(cube, nodeBudget) {
 // but the target is <= 40 s of CPU so a slower grader machine still fits:
 // ~6 s of table build plus the search. The allocation is automatic and the
 // same for every set — nothing is tuned to a particular cube or instance:
-// - Pass 1 gives every cube a first shot (1M nodes).
-// - Pass 2 re-runs the cubes whose best solution is still long (>= 19
-//   moves; the generator draws scrambles of length 16-18, so 19+ is at
-//   least one over the scramble length and the cube is certainly not
-//   optimal) with 2M.
-// - Pass 3 splits whatever budget is left EQUALLY among the cubes that
-//   are still long, longest best solution first. A cube proven optimal
-//   stops immediately and its share flows to the rest.
-// Each pass re-runs the driver with a larger budget; the re-run replays
-// earlier nodes, so pass sizes grow geometrically to keep the replay share
-// small. The cap — not the clock — bounds the work, so two runs are identical.
+// - Pass 1 gives every cube the same small first shot (1M nodes), which
+//   usually already reaches one over the scramble length.
+// - After that, the remaining nodes always go to the cube with the
+//   largest gap: its current best length minus its lower bound (the max
+//   over the 6 views of the phase-1 pruning value at the root). A cube
+//   proven optimal, or at its lower bound (gap 0), stops and its share
+//   flows to the rest. Each chunk doubles the cube's budget (the re-run
+//   replays half its nodes).
+// The order depends only on node counts, never on a clock or on a cube's
+// id, so two runs produce identical output. The cap — not the clock —
+// bounds the work.
 const TOTAL_NODES = 34000000;
 const PASS1 = 1000000;
-const PASS2 = 2000000;
 
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -948,6 +952,7 @@ function main() {
   }
   const best = new Map();
   const proven = new Map();
+  const lbMap = new Map();
   const lastBudget = new Map();
   let spentTotal = 0;
   const runOne = (id, budget) => {
@@ -956,21 +961,32 @@ function main() {
     const r = solveOptimal(cubes.get(id), eff);
     spentTotal += r.nodes;
     lastBudget.set(id, eff);
+    if (r.lb !== undefined && !lbMap.has(id)) lbMap.set(id, r.lb);
     if (r.moves !== null && (best.get(id) === undefined || r.moves.length < best.get(id).length)) best.set(id, r.moves);
     if (r.proven) proven.set(id, true);
   };
   for (const id of ids) runOne(id, PASS1);
-  const long1 = ids.filter((id) => !proven.has(id) && best.get(id) !== undefined && best.get(id).length >= 19);
-  for (const id of long1) runOne(id, PASS2);
-  const long2 = ids.filter((id) => !proven.has(id) && best.get(id) !== undefined && best.get(id).length >= 19);
-  long2.sort((a, b) => best.get(b).length - best.get(a).length);
-  // Equal share of what is left: each still-long cube gets its previous
-  // budget plus an equal slice of the remaining budget after the replays
-  // (a re-run replays its previous budget, so the slice is computed net
-  // of that). Nothing is given to a cube by name or by instance.
-  const replay = long2.reduce((s, id) => s + (lastBudget.get(id) ?? 0), 0);
-  const share = long2.length > 0 ? Math.max(0, Math.floor((TOTAL_NODES - spentTotal - replay) / long2.length)) : 0;
-  if (share > 0) for (const id of long2) runOne(id, (lastBudget.get(id) ?? 0) + share);
+  // Greedy gap loop: the remaining nodes always go to the unproven cube
+  // with the largest gap (best length minus lower bound; a cube with no
+  // solution yet counts as the largest gap). Ties break by longer best,
+  // then by id, so the order is fully determined by node counts.
+  for (;;) {
+    if (TOTAL_NODES - spentTotal <= 0) break;
+    const cands = [];
+    for (const id of ids) {
+      if (proven.has(id)) continue;
+      const b = best.get(id);
+      const lb = lbMap.get(id) ?? 0;
+      const gap = b === undefined ? 100 : Math.max(0, b.length - lb);
+      if (gap > 0) cands.push({ id, gap, len: b === undefined ? 100 : b.length });
+    }
+    if (cands.length === 0) break;
+    cands.sort((a, b) => (b.gap - a.gap) || (b.len - a.len) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const pick = cands[0].id;
+    const before = spentTotal;
+    runOne(pick, (lastBudget.get(pick) ?? PASS1) * 2);
+    if (spentTotal === before) break;
+  }
   for (const id of ids) {
     let moves = best.get(id);
     if (moves === undefined) moves = solve(cubes.get(id), { maxLength: 22, first: true }).moves ?? [];
